@@ -1,0 +1,47 @@
+Phân tích lỗ hổng bảo mật trong chức năng đăng nhập
+
+1. Mật khẩu được so sánh trực tiếp bằng data.password != user.password
+Nguy cơ: mật khẩu gần như chắc chắn đang được lưu ở dạng plaintext trong cơ sở dữ liệu. Nếu database bị lộ do SQL injection, backup rò rỉ hoặc nhân sự nội bộ truy cập trái phép, toàn bộ mật khẩu người dùng sẽ bị lộ ngay lập tức, kể cả khi người dùng dùng lại mật khẩu đó cho hệ thống khác.
+Cách khắc phục: băm mật khẩu bằng Bcrypt ngay khi đăng ký, khi đăng nhập dùng bcrypt.checkpw để so khớp, không bao giờ lưu hoặc so sánh mật khẩu ở dạng plaintext.
+
+2. Payload JWT chứa trực tiếp trường password của người dùng
+Nguy cơ: payload của JWT chỉ được mã hóa Base64Url chứ không được mã hóa để che giấu dữ liệu, bất kỳ ai có được token đều đọc được password mà không cần biết SECRET_KEY. Nếu mật khẩu là hash yếu hoặc bị lộ, kẻ tấn công có thể brute-force offline.
+Cách khắc phục: payload chỉ nên chứa thông tin định danh tối thiểu như email, user_id, role, tuyệt đối không đưa mật khẩu hay password_hash vào token.
+
+3. SECRET_KEY được hardcode trực tiếp trong code với giá trị đơn giản 123456
+Nguy cơ: khóa quá ngắn, dễ đoán, lại bị commit thẳng vào source code nên có thể bị lộ qua lịch sử Git. Kẻ tấn công biết được SECRET_KEY có thể tự ký token giả với bất kỳ role nào, kể cả admin, từ đó chiếm toàn quyền hệ thống.
+Cách khắc phục: sử dụng khóa ngẫu nhiên đủ mạnh, tối thiểu 32 byte, lưu trong biến môi trường thông qua file .env hoặc dịch vụ quản lý secret, không commit khóa vào repository.
+
+4. Token không có trường exp quy định thời gian hết hạn
+Nguy cơ: token phát hành một lần sẽ có hiệu lực vĩnh viễn. Nếu token bị đánh cắp qua tấn công XSS, lộ qua log hệ thống hoặc bị chặn giữa đường truyền, kẻ tấn công có thể sử dụng token đó mãi mãi mà hệ thống không có cách nào thu hồi.
+Cách khắc phục: luôn thêm trường exp khi tạo token, ví dụ đặt thời gian hết hạn 30 phút, kết hợp thêm cơ chế refresh token nếu cần duy trì phiên đăng nhập dài hơn.
+
+5. Không kiểm tra trạng thái is_active của tài khoản trước khi cấp token
+Nguy cơ: tài khoản đã bị khóa hoặc vô hiệu hóa vẫn có thể đăng nhập và lấy được access token bình thường, làm vô hiệu hóa hoàn toàn cơ chế khóa tài khoản của hệ thống, ví dụ khóa do vi phạm hoặc nghi ngờ tài khoản bị chiếm quyền.
+Cách khắc phục: sau khi xác thực mật khẩu thành công, kiểm tra thêm điều kiện is_active và từ chối cấp token nếu tài khoản đang bị khóa.
+
+6. Thông báo lỗi phân biệt rõ ràng giữa email không tồn tại và mật khẩu không chính xác
+Nguy cơ: đây là lỗ hổng User Enumeration, kẻ tấn công có thể dò ra danh sách email đã đăng ký trong hệ thống chỉ bằng cách thử đăng nhập hàng loạt, từ đó phục vụ cho tấn công brute-force có chủ đích hoặc gửi email phishing đúng đối tượng.
+Cách khắc phục: dùng chung một thông báo lỗi mơ hồ cho cả hai trường hợp, ví dụ Email hoặc mật khẩu không chính xác, không tiết lộ việc email có tồn tại trong hệ thống hay không.
+
+7. Trả lỗi qua trường success trong body nhưng HTTP status code vẫn là 200 OK
+Nguy cơ: client, proxy hoặc hệ thống giám sát không thể phân biệt request thành công hay thất bại chỉ dựa vào status code vì lúc nào cũng nhận được 200, dễ gây lỗi logic ở phía client và khó audit log theo chuẩn HTTP.
+Cách khắc phục: dùng HTTPException với status code phù hợp, cụ thể là 401 Unauthorized khi thông tin đăng nhập không chính xác, để client và các tầng trung gian xử lý đúng theo chuẩn REST.
+
+Ngoài các vấn đề trên, hàm cũng không có cơ chế giới hạn số lần thử đăng nhập. Dù đã khắc phục toàn bộ các lỗi ở trên, hệ thống vẫn có thể bị brute-force mật khẩu nếu không bổ sung thêm rate limiting hoặc khóa tạm thời sau nhiều lần đăng nhập sai liên tiếp.
+
+Luồng xử lý đăng nhập sau khi đã sửa
+
+Khi nhận được request tại POST /auth/login, hệ thống thực hiện tuần tự các bước sau.
+
+Bước một, dữ liệu đầu vào được Pydantic validate ngay ở tầng schema, đảm bảo email đúng định dạng và password không rỗng trước khi vào tới logic xử lý.
+
+Bước hai, hệ thống truy vấn người dùng theo email. Nếu không tìm thấy, trả về lỗi 401 với thông báo chung Email hoặc mật khẩu không chính xác, không tiết lộ việc email có tồn tại hay không.
+
+Bước ba, nếu tìm thấy người dùng, hệ thống kiểm tra trường is_active. Nếu tài khoản đang bị khóa, trả về lỗi riêng cho biết tài khoản đã bị khóa, tách biệt khỏi lỗi sai thông tin đăng nhập.
+
+Bước bốn, hệ thống dùng bcrypt.checkpw để so khớp mật khẩu người dùng nhập với password_hash đã lưu trong cơ sở dữ liệu. Nếu không khớp, trả về cùng thông báo lỗi chung như trường hợp không tìm thấy email ở bước hai, nhằm tránh lộ thông tin tài khoản nào tồn tại.
+
+Bước năm, nếu mật khẩu khớp, hệ thống tạo access token bằng jwt.encode với payload chỉ chứa các trường định danh tối thiểu là sub, user_id, role và trường exp quy định thời gian hết hạn 30 phút kể từ thời điểm phát hành. Token được ký bằng thuật toán HS256 với SECRET_KEY lấy từ biến môi trường, không hardcode trong source code.
+
+Bước sáu, hệ thống trả về access_token cùng token_type và expires_in cho client, với status code 200. Từ thời điểm này, mọi request tới các API cần xác thực sẽ đính kèm token trong header Authorization theo dạng Bearer, và ở các API đó hệ thống luôn giải mã token, kiểm tra chữ ký và thời gian hết hạn, sau đó truy vấn lại người dùng từ cơ sở dữ liệu bằng user_id thay vì tin tưởng hoàn toàn dữ liệu nằm sẵn trong payload.
